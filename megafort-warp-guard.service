@@ -1,0 +1,19 @@
+[Unit]
+Description=Check and recover the Megafort WARP endpoint
+Wants=network-online.target
+After=network-online.target wg-quick@warp.service
+ConditionPathExists=/sys/class/net/warp
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/megafort-warp-guard
+TimeoutStartSec=5min
+TimeoutStopSec=12s
+KillMode=mixed
+StateDirectory=megafort-warp-guard
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/etc/wireguard
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true

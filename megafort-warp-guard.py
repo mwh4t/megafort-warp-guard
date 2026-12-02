@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Recover a single-peer Cloudflare WARP interface on Linux."""
+
+import argparse
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+INGRESS = 'engage.cloudflareclient.com'
+CONSUMER_NET = ipaddress.ip_network('162.159.192.0/24')
+SEED_ADDRESSES = ('162.159.192.1', '162.159.192.2', '162.159.192.3')
+PORTS = (2408, 1701, 4500, 500)
+TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
+GOOGLE_URL = 'https://www.google.com/generate_204'
+GEMINI_URL = 'https://gemini.google.com/'
+GEMINI_REGION = re.compile(r',2,1,200,"([A-Z]{2,3})"')
+RETRY_DELAY = 240
+ENDPOINT_LINE = re.compile(r'^([ \t]*Endpoint[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
+
+
+def peer_state(interface):
+    output = subprocess.check_output(['wg', 'show', interface, 'endpoints'], text=True, timeout=3)
+    (record,) = output.splitlines()
+    peer, endpoint = record.split()
+    if endpoint == '(none)':
+        raise ValueError('WARP peer has no current endpoint')
+    return peer, endpoint
+
+
+def set_endpoint(interface, peer, endpoint):
+    subprocess.run(['wg', 'set', interface, 'peer', peer, 'endpoint', endpoint], check=True, timeout=3, capture_output=True)
+
+
+def curl(url, *, interface=None, family=4, status_only=False):
+    args = ['curl', '--disable', '--silent', '--noproxy', '*', f'-{family}', '--connect-timeout', '7', '--max-time', '8']
+    if interface:
+        args += ['--interface', f'if!{interface}']
+    if status_only:
+        args += ['--output', '/dev/null', '--write-out', '%{http_code}']
+    else:
+        args.append('--fail')
+    result = subprocess.run([*args, url], capture_output=True, text=True, timeout=10)
+    return result.stdout if result.returncode == 0 else ''
+
+
+def traffic_works(interface=None, family=4):
+    expected = {'warp=on', 'warp=plus'} if interface else {'warp=off'}
+    trace = curl(TRACE_URL, interface=interface, family=family)
+    return bool(expected.intersection(trace.splitlines())) and curl(
+        GOOGLE_URL, interface=interface, family=family, status_only=True
+    ) == '204'
+
+
+def candidates():
+    try:
+        answers = socket.getaddrinfo(INGRESS, None, socket.AF_INET, socket.SOCK_DGRAM)
+    except socket.gaierror:
+        answers = []
+    addresses = [record[4][0] for record in answers if ipaddress.ip_address(record[4][0]) in CONSUMER_NET]
+    unique_addresses = list(dict.fromkeys([*addresses, *SEED_ADDRESSES]))
+    return [f'{address}:{port}' for address in unique_addresses[:3] for port in PORTS]
+
+
+def persist_endpoint(path, endpoint):
+    previous = path.read_text(encoding='utf-8')
+    metadata = path.stat()
+    updated, count = ENDPOINT_LINE.subn(lambda match: match[1] + endpoint, previous)
+    if count != 1:
+        raise ValueError('Expected exactly one Endpoint')
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as temp:
+        try:
+            os.fchmod(temp.fileno(), metadata.st_mode & 0o777)
+            os.fchown(temp.fileno(), metadata.st_uid, metadata.st_gid)
+            temp.write(updated)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.replace(temp.name, path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+
+
+def recover(interface, config, state_dir, family=4):
+    retry_marker = state_dir / f'{interface}.last-failed-search'
+    for _ in range(2):
+        if traffic_works(interface, family):
+            retry_marker.unlink(missing_ok=True)
+            return 0
+    if retry_marker.exists() and time.time() - retry_marker.stat().st_mtime < RETRY_DELAY:
+        print('Verified endpoint search will retry after the cooldown', file=sys.stderr)
+        return 1
+    if not traffic_works():
+        print('Direct probes also failed; WARP endpoint left alone', file=sys.stderr)
+        return 1
+
+    peer, original = peer_state(interface)
+    selected = None
+    try:
+        for endpoint in candidates():
+            if endpoint == original:
+                continue
+            set_endpoint(interface, peer, endpoint)
+            if traffic_works(interface, family) and peer_state(interface) == (peer, endpoint):
+                persist_endpoint(config, endpoint)
+                selected = endpoint
+                retry_marker.unlink(missing_ok=True)
+                print(f'WARP recovered: {original} -> {endpoint} (WARP trace and Google HTTP 204)')
+                return 0
+    finally:
+        if selected is None:
+            set_endpoint(interface, peer, original)
+    retry_marker.touch()
+    print(f'No verified WARP endpoint found; restored {original}', file=sys.stderr)
+    return 1
+
+
+def stop(_signum, _frame):
+    raise SystemExit(143)
+
+
+def report(interface, family):
+    _, endpoint = peer_state(interface)
+    works = traffic_works(interface, family)
+    marker = GEMINI_REGION.search(curl(GEMINI_URL, interface=interface, family=family)) if works else None
+    print(json.dumps({'interface': interface, 'endpoint': endpoint, 'ipv': family, 'warp_verified': works,
+                      'gemini_region_marker': marker[1] if marker else None}))
+    return 0 if works else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--interface', default='warp')
+    parser.add_argument('--config', type=Path)
+    parser.add_argument('--state-dir', type=Path, default=Path(os.environ.get(
+        'STATE_DIRECTORY', '/var/lib/megafort-warp-guard'
+    )))
+    parser.add_argument('--family', type=int, choices=[4, 6], default=4, help='Address family for tunnel probes')
+    parser.add_argument('--status', action='store_true', help='Check the tunnel and report the Gemini region marker')
+    args = parser.parse_args()
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}', args.interface):
+        parser.error('invalid interface name')
+    config = args.config or Path('/etc/wireguard') / f'{args.interface}.conf'
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        if args.status:
+            return report(args.interface, args.family)
+        args.state_dir.mkdir(mode=0o700, exist_ok=True)
+        with (args.state_dir / f'{args.interface}.lock').open('a', encoding='utf-8') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            return recover(args.interface, config, args.state_dir, args.family)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'WARP recovery stopped: {type(error).__name__}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
