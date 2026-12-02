@@ -61,6 +61,15 @@ def traffic_works(interface=None, family=4):
     ) == '204'
 
 
+def gemini_region(interface, family):
+    marker = GEMINI_REGION.search(curl(GEMINI_URL, interface=interface, family=family))
+    return marker[1] if marker else None
+
+
+def healthy(interface, family, regions):
+    return traffic_works(interface, family) and (not regions or gemini_region(interface, family) in regions)
+
+
 def candidates():
     try:
         answers = socket.getaddrinfo(INGRESS, None, socket.AF_INET, socket.SOCK_DGRAM)
@@ -89,16 +98,16 @@ def persist_endpoint(path, endpoint):
             Path(temp.name).unlink(missing_ok=True)
 
 
-def recover(interface, config, state_dir, family=4):
+def recover(interface, config, state_dir, family=4, regions=()):
     retry_marker = state_dir / f'{interface}.last-failed-search'
     for _ in range(2):
-        if traffic_works(interface, family):
+        if healthy(interface, family, regions):
             retry_marker.unlink(missing_ok=True)
             return 0
     if retry_marker.exists() and time.time() - retry_marker.stat().st_mtime < RETRY_DELAY:
         print('Verified endpoint search will retry after the cooldown', file=sys.stderr)
         return 1
-    if not traffic_works():
+    if not traffic_works() or (regions and gemini_region(None, 4) is None):
         print('Direct probes also failed; WARP endpoint left alone', file=sys.stderr)
         return 1
 
@@ -109,11 +118,11 @@ def recover(interface, config, state_dir, family=4):
             if endpoint == original:
                 continue
             set_endpoint(interface, peer, endpoint)
-            if traffic_works(interface, family) and peer_state(interface) == (peer, endpoint):
+            if healthy(interface, family, regions) and peer_state(interface) == (peer, endpoint):
                 persist_endpoint(config, endpoint)
                 selected = endpoint
                 retry_marker.unlink(missing_ok=True)
-                print(f'WARP recovered: {original} -> {endpoint} (WARP trace and Google HTTP 204)')
+                print(f'WARP recovered: {original} -> {endpoint} (egress verified)')
                 return 0
     finally:
         if selected is None:
@@ -127,13 +136,13 @@ def stop(_signum, _frame):
     raise SystemExit(143)
 
 
-def report(interface, family):
+def report(interface, family, regions):
     _, endpoint = peer_state(interface)
     works = traffic_works(interface, family)
-    marker = GEMINI_REGION.search(curl(GEMINI_URL, interface=interface, family=family)) if works else None
+    marker = gemini_region(interface, family) if works else None
     print(json.dumps({'interface': interface, 'endpoint': endpoint, 'ipv': family, 'warp_verified': works,
-                      'gemini_region_marker': marker[1] if marker else None}))
-    return 0 if works else 1
+                      'gemini_region_marker': marker}))
+    return 0 if works and (not regions or marker in regions) else 1
 
 
 def main():
@@ -144,22 +153,25 @@ def main():
         'STATE_DIRECTORY', '/var/lib/megafort-warp-guard'
     )))
     parser.add_argument('--family', type=int, choices=[4, 6], default=4, help='Address family for tunnel probes')
+    parser.add_argument('--region', action='append', default=[], help='Require this Gemini region marker, repeatable')
     parser.add_argument('--status', action='store_true', help='Check the tunnel and report the Gemini region marker')
     args = parser.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}', args.interface):
         parser.error('invalid interface name')
+    if any(not re.fullmatch(r'[A-Z]{2,3}', region) for region in args.region):
+        parser.error('invalid Gemini region marker')
     config = args.config or Path('/etc/wireguard') / f'{args.interface}.conf'
     signal.signal(signal.SIGTERM, stop)
     try:
         if args.status:
-            return report(args.interface, args.family)
+            return report(args.interface, args.family, args.region)
         args.state_dir.mkdir(mode=0o700, exist_ok=True)
         with (args.state_dir / f'{args.interface}.lock').open('a', encoding='utf-8') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
-            return recover(args.interface, config, args.state_dir, args.family)
+            return recover(args.interface, config, args.state_dir, args.family, args.region)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'WARP recovery stopped: {type(error).__name__}', file=sys.stderr)
         return 1

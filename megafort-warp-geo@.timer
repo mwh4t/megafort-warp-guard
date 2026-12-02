@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically check WARP and Gemini egress on %i
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

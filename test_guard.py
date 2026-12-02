@@ -55,3 +55,15 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(guard.recover('wan', self.config, self.state), 1)
             self.assertEqual(set_.call_args_list, [call('wan', 'peer', NEW), call('wan', 'peer', OLD)])
         self.assertIn(OLD, self.config.read_text())
+
+    def test_regional_check_rejects_a_healthy_tunnel_in_a_different_region(self):
+        with (
+            patch.object(guard, 'traffic_works', return_value=True),
+            patch.object(guard, 'gemini_region', side_effect=['RUS', 'RUS', 'FIN', 'RUS']),
+            patch.object(guard, 'peer_state', return_value=('peer', OLD)),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            self.assertEqual(guard.recover('wan', self.config, self.state, 6, ('FIN',)), 1)
+            self.assertEqual(set_.call_args_list, [call('wan', 'peer', NEW), call('wan', 'peer', OLD)])
+        self.assertIn(OLD, self.config.read_text())

@@ -1,0 +1,20 @@
+[Unit]
+Description=Check WARP and Gemini egress on %i
+Wants=network-online.target
+After=network-online.target wg-quick@%i.service
+ConditionPathExists=/sys/class/net/%i
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/megafort-warp-geo-%i
+ExecStart=/usr/local/sbin/megafort-warp-guard --interface %i --family 6 --region ${REGION}
+TimeoutStartSec=8min
+TimeoutStopSec=12s
+KillMode=mixed
+StateDirectory=megafort-warp-guard
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/etc/wireguard
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
