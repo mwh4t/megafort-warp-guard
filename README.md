@@ -45,8 +45,3 @@ python3 -m unittest -v
 ```
 
 остановить автопоиск можно через `sudo systemctl disable --now megafort-warp-guard.timer`
-
-## участники
-
-- [mwh4t](https://github.com/mwh4t) - проект Megafort VPN и эксплуатация
-- [OpenAI Codex](https://openai.com/codex/) - скрипт, тесты и документация
