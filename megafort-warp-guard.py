@@ -26,6 +26,54 @@ GEMINI_URL = 'https://gemini.google.com/'
 GEMINI_REGION = re.compile(r',2,1,200,"([A-Z]{2,3})"')
 RETRY_DELAY = 240
 ENDPOINT_LINE = re.compile(r'^([ \t]*Endpoint[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
+POSTUP_LINE = re.compile(r'^[ \t]*PostUp[ \t]*=[ \t]*(.+)$', re.MULTILINE)
+
+
+def parse_ipv6_policy(config, interface):
+    if not config.exists():
+        return []
+    text = config.read_text(encoding='utf-8').replace('%i', interface)
+    iface = re.escape(interface)
+    rule_re = re.compile(rf'\bip\s+-6\s+rule\s+(?:add|replace)\s+pref\s+(\d+)\s+oif\s+{iface}\s+lookup\s+(\d+)\b')
+    pairs = []
+    for match in POSTUP_LINE.finditer(text):
+        for pref, table in rule_re.findall(match[1]):
+            pair = (int(pref), int(table))
+            if pair not in pairs:
+                pairs.append(pair)
+    return pairs
+
+
+def ensure_ipv6_routing(interface, config):
+    pairs = parse_ipv6_policy(config, interface)
+    if not pairs:
+        return False
+    rules = subprocess.check_output(['ip', '-6', 'rule', 'show'], text=True, timeout=3)
+    restored = False
+    for pref, table in pairs:
+        changed = False
+        routes = subprocess.check_output(['ip', '-6', 'route', 'show', 'table', str(table)], text=True, timeout=3)
+        if not re.search(rf'^default\s+dev\s+{re.escape(interface)}\b', routes, re.MULTILINE):
+            subprocess.run(
+                ['ip', '-6', 'route', 'replace', 'default', 'dev', interface, 'table', str(table)],
+                check=True,
+                timeout=3,
+                capture_output=True,
+            )
+            changed = True
+        rule_pat = rf'^{pref}:\s+.*\boif\s+{re.escape(interface)}\b.*\blookup\s+{table}\b'
+        if not re.search(rule_pat, rules, re.MULTILINE):
+            subprocess.run(
+                ['ip', '-6', 'rule', 'add', 'pref', str(pref), 'oif', interface, 'lookup', str(table)],
+                check=True,
+                timeout=3,
+                capture_output=True,
+            )
+            changed = True
+        if changed:
+            restored = True
+            print(f'Restored IPv6 policy routing for {interface} (pref {pref}, table {table})')
+    return restored
 
 
 def peer_state(interface):
@@ -99,6 +147,8 @@ def persist_endpoint(path, endpoint):
 
 
 def recover(interface, config, state_dir, family=4, regions=()):
+    if family == 6:
+        ensure_ipv6_routing(interface, config)
     retry_marker = state_dir / f'{interface}.last-failed-search'
     for _ in range(2):
         if healthy(interface, family, regions):

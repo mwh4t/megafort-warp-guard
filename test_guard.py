@@ -67,3 +67,100 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(guard.recover('wan', self.config, self.state, 6, ('FIN',)), 1)
             self.assertEqual(set_.call_args_list, [call('wan', 'peer', NEW), call('wan', 'peer', OLD)])
         self.assertIn(OLD, self.config.read_text())
+
+    def test_parse_ipv6_policy_expands_interface_placeholder(self):
+        cfg = self.state / 'warp-ai.conf'
+        cfg.write_text(
+            '[Interface]\n'
+            'PostUp = ip -6 route add default dev %i table 62117; ip -6 rule add pref 31777 oif %i lookup 62117\n'
+            'PostUp = ip -6 rule add pref 31800 oif warp-ai lookup 62118\n'
+        )
+        self.assertEqual(guard.parse_ipv6_policy(cfg, 'warp-ai'), [(31777, 62117), (31800, 62118)])
+
+    def test_ensure_ipv6_routing_restores_missing_rule_only(self):
+        cfg = self.state / 'warp-ai.conf'
+        cfg.write_text(
+            '[Interface]\n'
+            'PostUp = ip -6 route add default dev %i table 62117; ip -6 rule add pref 31777 oif %i lookup 62117\n'
+        )
+        with (
+            patch.object(
+                guard.subprocess,
+                'check_output',
+                side_effect=[
+                    '0:\tfrom all lookup local\n32766:\tfrom all lookup main\n',
+                    'default dev warp-ai metric 1024 pref medium\n',
+                ],
+            ),
+            patch.object(guard.subprocess, 'run') as run_,
+        ):
+            self.assertTrue(guard.ensure_ipv6_routing('warp-ai', cfg))
+            run_.assert_called_once_with(
+                ['ip', '-6', 'rule', 'add', 'pref', '31777', 'oif', 'warp-ai', 'lookup', '62117'],
+                check=True,
+                timeout=3,
+                capture_output=True,
+            )
+
+    def test_ensure_ipv6_routing_restores_route_and_rule_when_both_missing(self):
+        cfg = self.state / 'warp-ai.conf'
+        cfg.write_text(
+            '[Interface]\n'
+            'PostUp = ip -6 route add default dev %i table 62117; ip -6 rule add pref 31777 oif %i lookup 62117\n'
+        )
+        with (
+            patch.object(guard.subprocess, 'check_output', side_effect=['0:\tfrom all lookup local\n', '']),
+            patch.object(guard.subprocess, 'run') as run_,
+        ):
+            self.assertTrue(guard.ensure_ipv6_routing('warp-ai', cfg))
+            self.assertEqual(
+                run_.call_args_list,
+                [
+                    call(
+                        ['ip', '-6', 'route', 'replace', 'default', 'dev', 'warp-ai', 'table', '62117'],
+                        check=True,
+                        timeout=3,
+                        capture_output=True,
+                    ),
+                    call(
+                        ['ip', '-6', 'rule', 'add', 'pref', '31777', 'oif', 'warp-ai', 'lookup', '62117'],
+                        check=True,
+                        timeout=3,
+                        capture_output=True,
+                    ),
+                ],
+            )
+
+    def test_ensure_ipv6_routing_skips_when_present(self):
+        cfg = self.state / 'warp-ai.conf'
+        cfg.write_text(
+            '[Interface]\n'
+            'PostUp = ip -6 route add default dev %i table 62117; ip -6 rule add pref 31777 oif %i lookup 62117\n'
+        )
+        with (
+            patch.object(
+                guard.subprocess,
+                'check_output',
+                side_effect=[
+                    '0:\tfrom all lookup local\n31777:\tfrom all oif warp-ai lookup 62117\n',
+                    'default dev warp-ai metric 1024 pref medium\n',
+                ],
+            ),
+            patch.object(guard.subprocess, 'run') as run_,
+        ):
+            self.assertFalse(guard.ensure_ipv6_routing('warp-ai', cfg))
+            run_.assert_not_called()
+
+    def test_recover_ipv6_restores_routing_before_endpoint_search(self):
+        self.config.write_text(
+            f'[Interface]\nPostUp = ip -6 rule add pref 31777 oif %i lookup 62117\n[Peer]\nEndpoint = {OLD}\n'
+        )
+        with (
+            patch.object(guard, 'ensure_ipv6_routing', return_value=True) as ensure_,
+            patch.object(guard, 'traffic_works', return_value=True),
+            patch.object(guard, 'gemini_region', return_value='FIN'),
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            self.assertEqual(guard.recover('wan', self.config, self.state, 6, ('FIN',)), 0)
+            ensure_.assert_called_once_with('wan', self.config)
+            set_.assert_not_called()

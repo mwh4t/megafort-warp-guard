@@ -36,6 +36,16 @@ sudo systemctl enable --now megafort-warp-geo@warp-ai.timer
 проверка сверяет маркер на публичной странице Gemini
 для одного интерфейса достаточно одного таймера
 
+при `--family 6` скрипт перед проверкой сверяет правила `ip -6 rule` / `ip -6 route` из `PostUp` конфига WireGuard и восстанавливает их при пропаже
+
+чтобы `systemd-networkd` не сбрасывал сторонние правила маршрутизации при перезапуске во время обновлений, установите конфиг drop-in:
+
+```sh
+sudo install -d -m 0755 /etc/systemd/networkd.conf.d
+sudo install -m 0644 10-keep-foreign-rules.conf /etc/systemd/networkd.conf.d/
+sudo systemctl reload-or-restart systemd-networkd
+```
+
 ## проверка
 
 ```sh
