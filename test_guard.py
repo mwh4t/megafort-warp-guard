@@ -131,6 +131,36 @@ class GuardTest(unittest.TestCase):
                 ],
             )
 
+    def test_missing_fib_is_recreated_but_other_read_errors_stop_recovery(self):
+        cfg = self.state / 'warp-ai.conf'
+        cfg.write_text('PostUp = ip -6 rule add pref 31777 oif %i lookup 62117\n')
+        for message in ['Error: ipv6: FIB table does not exist.', 'Operation not permitted']:
+            error = guard.subprocess.CalledProcessError(2, 'ip', stderr=message)
+            with (
+                self.subTest(message=message),
+                patch.object(guard.subprocess, 'check_output', side_effect=['', error]),
+                patch.object(guard.subprocess, 'run') as run_,
+            ):
+                if 'FIB' in message:
+                    self.assertTrue(guard.ensure_ipv6_routing('warp-ai', cfg))
+                    self.assertEqual(run_.call_count, 2)
+                else:
+                    with self.assertRaises(guard.subprocess.CalledProcessError):
+                        guard.ensure_ipv6_routing('warp-ai', cfg)
+                    run_.assert_not_called()
+
+    def test_similarly_named_interface_is_not_a_match(self):
+        cfg = self.state / 'warp-ai.conf'
+        cfg.write_text('PostUp = ip -6 rule add pref 31777 oif %i lookup 62117\n')
+        with (
+            patch.object(guard.subprocess, 'check_output', side_effect=[
+                '31777: from all oif warp-ai-old lookup 62117', 'default dev warp-ai-old',
+            ]),
+            patch.object(guard.subprocess, 'run') as run_,
+        ):
+            self.assertTrue(guard.ensure_ipv6_routing('warp-ai', cfg))
+            self.assertEqual(run_.call_count, 2)
+
     def test_ensure_ipv6_routing_skips_when_present(self):
         cfg = self.state / 'warp-ai.conf'
         cfg.write_text(

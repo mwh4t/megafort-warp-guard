@@ -52,8 +52,17 @@ def ensure_ipv6_routing(interface, config):
     restored = False
     for pref, table in pairs:
         changed = False
-        routes = subprocess.check_output(['ip', '-6', 'route', 'show', 'table', str(table)], text=True, timeout=3)
-        if not re.search(rf'^default\s+dev\s+{re.escape(interface)}\b', routes, re.MULTILINE):
+        try:
+            routes = subprocess.check_output(
+                ['ip', '-6', 'route', 'show', 'table', str(table)],
+                text=True, timeout=3, stderr=subprocess.PIPE, env={**os.environ, 'LC_ALL': 'C'},
+            )
+        except subprocess.CalledProcessError as exc:
+            # iproute2 can signal a missing FIB with a nonzero exit instead of an empty dump.
+            if 'FIB table does not exist' not in (exc.stderr or ''):
+                raise
+            routes = ''
+        if not re.search(rf'^default\s+dev\s+{re.escape(interface)}(?=\s|$)', routes, re.MULTILINE):
             subprocess.run(
                 ['ip', '-6', 'route', 'replace', 'default', 'dev', interface, 'table', str(table)],
                 check=True,
@@ -61,7 +70,7 @@ def ensure_ipv6_routing(interface, config):
                 capture_output=True,
             )
             changed = True
-        rule_pat = rf'^{pref}:\s+.*\boif\s+{re.escape(interface)}\b.*\blookup\s+{table}\b'
+        rule_pat = rf'^{pref}:\s+.*\boif\s+{re.escape(interface)}(?=\s|$).*\blookup\s+{table}\b'
         if not re.search(rule_pat, rules, re.MULTILINE):
             subprocess.run(
                 ['ip', '-6', 'rule', 'add', 'pref', str(pref), 'oif', interface, 'lookup', str(table)],
