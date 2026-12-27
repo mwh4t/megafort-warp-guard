@@ -17,8 +17,15 @@ from pathlib import Path
 
 
 INGRESS = 'engage.cloudflareclient.com'
-CONSUMER_NET = ipaddress.ip_network('162.159.192.0/24')
-SEED_ADDRESSES = ('162.159.192.1', '162.159.192.2', '162.159.192.3')
+CONSUMER_NET = ipaddress.ip_network('162.159.192.0/23')
+SEED_ADDRESSES = (
+    '162.159.192.1',
+    '162.159.192.2',
+    '162.159.192.3',
+    '162.159.193.1',
+    '162.159.193.2',
+    '162.159.193.3',
+)
 PORTS = (2408, 1701, 4500, 500)
 TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
 GOOGLE_URL = 'https://www.google.com/generate_204'
@@ -48,7 +55,9 @@ def ensure_ipv6_routing(interface, config):
     pairs = parse_ipv6_policy(config, interface)
     if not pairs:
         return False
-    rules = subprocess.check_output(['ip', '-6', 'rule', 'show'], text=True, timeout=3)
+    rules = subprocess.check_output(
+        ['ip', '-6', 'rule', 'show'], text=True, timeout=3, env={**os.environ, 'LC_ALL': 'C'}
+    )
     restored = False
     for pref, table in pairs:
         changed = False
@@ -85,6 +94,30 @@ def ensure_ipv6_routing(interface, config):
     return restored
 
 
+def ipv6_policy_ok(interface, config):
+    pairs = parse_ipv6_policy(config, interface)
+    if not pairs:
+        return None
+    env = {**os.environ, 'LC_ALL': 'C'}
+    rules = subprocess.check_output(['ip', '-6', 'rule', 'show'], text=True, timeout=3, env=env)
+    for pref, table in pairs:
+        try:
+            routes = subprocess.check_output(
+                ['ip', '-6', 'route', 'show', 'table', str(table)],
+                text=True, timeout=3, stderr=subprocess.PIPE, env=env,
+            )
+        except subprocess.CalledProcessError as exc:
+            if 'FIB table does not exist' in (exc.stderr or ''):
+                return False
+            raise
+        if not re.search(rf'^default\s+dev\s+{re.escape(interface)}(?=\s|$)', routes, re.MULTILINE):
+            return False
+        rule_pat = rf'^{pref}:\s+.*\boif\s+{re.escape(interface)}(?=\s|$).*\blookup\s+{table}\b'
+        if not re.search(rule_pat, rules, re.MULTILINE):
+            return False
+    return True
+
+
 def peer_state(interface):
     output = subprocess.check_output(['wg', 'show', interface, 'endpoints'], text=True, timeout=3)
     (record,) = output.splitlines()
@@ -99,15 +132,31 @@ def set_endpoint(interface, peer, endpoint):
 
 
 def curl(url, *, interface=None, family=4, status_only=False):
-    args = ['curl', '--disable', '--silent', '--noproxy', '*', f'-{family}', '--connect-timeout', '7', '--max-time', '8']
+    args = ['curl', '--disable', '--silent', '--noproxy', '*', f'-{family}', '--connect-timeout', '7', '--max-time', '12']
     if interface:
         args += ['--interface', f'if!{interface}']
     if status_only:
         args += ['--output', '/dev/null', '--write-out', '%{http_code}']
     else:
         args.append('--fail')
-    result = subprocess.run([*args, url], capture_output=True, text=True, timeout=10)
+    result = subprocess.run([*args, url], capture_output=True, text=True, errors='replace', timeout=15)
     return result.stdout if result.returncode == 0 else ''
+
+
+def curl_with_status(url, *, interface=None, family=4):
+    marker = '\n__HTTP_CODE__:'
+    args = [
+        'curl', '--disable', '--silent', '--noproxy', '*', f'-{family}',
+        '--connect-timeout', '7', '--max-time', '12',
+        '--write-out', f'{marker}%{{http_code}}',
+    ]
+    if interface:
+        args += ['--interface', f'if!{interface}']
+    result = subprocess.run([*args, url], capture_output=True, text=True, errors='replace', timeout=15)
+    body, sep, code = result.stdout.rpartition(marker)
+    if result.returncode != 0 or not sep:
+        return '', ''
+    return body, code.strip()
 
 
 def traffic_works(interface=None, family=4):
@@ -116,6 +165,12 @@ def traffic_works(interface=None, family=4):
     return bool(expected.intersection(trace.splitlines())) and curl(
         GOOGLE_URL, interface=interface, family=family, status_only=True
     ) == '204'
+
+
+def gemini_probe(interface, family):
+    body, code = curl_with_status(GEMINI_URL, interface=interface, family=family)
+    match = GEMINI_REGION.search(body) if code == '200' else None
+    return code, (match[1] if match else None)
 
 
 def gemini_region(interface, family):
@@ -134,7 +189,7 @@ def candidates():
         answers = []
     addresses = [record[4][0] for record in answers if ipaddress.ip_address(record[4][0]) in CONSUMER_NET]
     unique_addresses = list(dict.fromkeys([*addresses, *SEED_ADDRESSES]))
-    return [f'{address}:{port}' for address in unique_addresses[:3] for port in PORTS]
+    return [f'{address}:{port}' for address in unique_addresses[:6] for port in PORTS]
 
 
 def persist_endpoint(path, endpoint):
@@ -166,9 +221,15 @@ def recover(interface, config, state_dir, family=4, regions=()):
     if retry_marker.exists() and time.time() - retry_marker.stat().st_mtime < RETRY_DELAY:
         print('Verified endpoint search will retry after the cooldown', file=sys.stderr)
         return 1
-    if not traffic_works() or (regions and gemini_region(None, 4) is None):
+    if not traffic_works():
         print('Direct probes also failed; WARP endpoint left alone', file=sys.stderr)
         return 1
+    if regions:
+        direct_code, direct_marker = gemini_probe(None, 4)
+        # stop only if direct gemini returned 200 without a recognized region marker
+        if direct_code == '200' and direct_marker is None:
+            print('Direct Gemini probe returned 200 without region marker; WARP endpoint left alone', file=sys.stderr)
+            return 1
 
     peer, original = peer_state(interface)
     selected = None
@@ -177,7 +238,16 @@ def recover(interface, config, state_dir, family=4, regions=()):
             if endpoint == original:
                 continue
             set_endpoint(interface, peer, endpoint)
-            if healthy(interface, family, regions) and peer_state(interface) == (peer, endpoint):
+            if not healthy(interface, family, regions):
+                continue
+            current = peer_state(interface)
+            # retry once if an in-flight packet roamed the peer back to the old endpoint
+            if current == (peer, original):
+                set_endpoint(interface, peer, endpoint)
+                if not healthy(interface, family, regions):
+                    continue
+                current = peer_state(interface)
+            if current == (peer, endpoint):
                 persist_endpoint(config, endpoint)
                 selected = endpoint
                 retry_marker.unlink(missing_ok=True)
@@ -195,12 +265,17 @@ def stop(_signum, _frame):
     raise SystemExit(143)
 
 
-def report(interface, family, regions):
+def report(interface, config, family, regions):
     _, endpoint = peer_state(interface)
     works = traffic_works(interface, family)
     marker = gemini_region(interface, family) if works else None
-    print(json.dumps({'interface': interface, 'endpoint': endpoint, 'ipv': family, 'warp_verified': works,
-                      'gemini_region_marker': marker}))
+    payload = {'interface': interface, 'endpoint': endpoint, 'ipv': family, 'warp_verified': works,
+               'gemini_region_marker': marker}
+    if family == 6:
+        policy_ok = ipv6_policy_ok(interface, config)
+        if policy_ok is not None:
+            payload['ipv6_policy_ok'] = policy_ok
+    print(json.dumps(payload))
     return 0 if works and (not regions or marker in regions) else 1
 
 
@@ -223,7 +298,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     try:
         if args.status:
-            return report(args.interface, args.family, args.region)
+            return report(args.interface, config, args.family, args.region)
         args.state_dir.mkdir(mode=0o700, exist_ok=True)
         with (args.state_dir / f'{args.interface}.lock').open('a', encoding='utf-8') as lock:
             try:

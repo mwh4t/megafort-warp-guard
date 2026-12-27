@@ -7,7 +7,7 @@ ConditionPathExists=/sys/class/net/warp
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/megafort-warp-guard
-TimeoutStartSec=5min
+TimeoutStartSec=8min
 TimeoutStopSec=12s
 KillMode=mixed
 StateDirectory=megafort-warp-guard

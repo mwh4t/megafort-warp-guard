@@ -59,7 +59,8 @@ class GuardTest(unittest.TestCase):
     def test_regional_check_rejects_a_healthy_tunnel_in_a_different_region(self):
         with (
             patch.object(guard, 'traffic_works', return_value=True),
-            patch.object(guard, 'gemini_region', side_effect=['RUS', 'RUS', 'FIN', 'RUS']),
+            patch.object(guard, 'gemini_probe', return_value=('200', 'FIN')),
+            patch.object(guard, 'gemini_region', side_effect=['RUS', 'RUS', 'RUS']),
             patch.object(guard, 'peer_state', return_value=('peer', OLD)),
             patch.object(guard, 'candidates', return_value=[NEW]),
             patch.object(guard, 'set_endpoint') as set_,
@@ -194,3 +195,72 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(guard.recover('wan', self.config, self.state, 6, ('FIN',)), 0)
             ensure_.assert_called_once_with('wan', self.config)
             set_.assert_not_called()
+
+    def test_candidates_include_193_subnet_seeds(self):
+        with patch.object(guard.socket, 'getaddrinfo', return_value=[]):
+            cands = guard.candidates()
+        self.assertIn('162.159.193.1:2408', cands)
+        self.assertEqual(len(cands), 24)
+
+    def test_direct_gemini_429_does_not_block_recovery(self):
+        with (
+            patch.object(guard, 'traffic_works', return_value=True),
+            patch.object(guard, 'gemini_probe', return_value=('429', None)),
+            patch.object(guard, 'gemini_region', side_effect=['RUS', 'RUS', 'FIN']),
+            patch.object(guard, 'peer_state', side_effect=[('peer', OLD), ('peer', NEW)]),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            self.assertEqual(guard.recover('wan', self.config, self.state, 6, ('FIN',)), 0)
+            set_.assert_called_once_with('wan', 'peer', NEW)
+        self.assertIn(NEW, self.config.read_text())
+
+    def test_direct_gemini_200_without_marker_stops_recovery(self):
+        with (
+            patch.object(guard, 'traffic_works', return_value=True),
+            patch.object(guard, 'gemini_probe', return_value=('200', None)),
+            patch.object(guard, 'gemini_region', return_value='RUS'),
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            self.assertEqual(guard.recover('wan', self.config, self.state, 6, ('FIN',)), 1)
+            set_.assert_not_called()
+
+    def test_roaming_race_retries_endpoint_once(self):
+        with (
+            patch.object(guard, 'traffic_works', side_effect=[False, False, True, True, True]),
+            patch.object(guard, 'peer_state', side_effect=[('peer', OLD), ('peer', OLD), ('peer', NEW)]),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            self.assertEqual(guard.recover('wan', self.config, self.state), 0)
+            self.assertEqual(set_.call_args_list, [call('wan', 'peer', NEW), call('wan', 'peer', NEW)])
+        self.assertIn(NEW, self.config.read_text())
+
+    def test_curl_uses_replace_errors_and_longer_timeout(self):
+        completed = guard.subprocess.CompletedProcess([], 0, stdout='ok', stderr='')
+        with patch.object(guard.subprocess, 'run', return_value=completed) as run_:
+            self.assertEqual(guard.curl(guard.GEMINI_URL, interface='warp-ai', family=6), 'ok')
+        kwargs = run_.call_args.kwargs
+        args = run_.call_args.args[0]
+        self.assertEqual(kwargs['errors'], 'replace')
+        self.assertEqual(kwargs['timeout'], 15)
+        self.assertIn('12', args)
+
+    def test_report_includes_ipv6_policy_ok(self):
+        self.config.write_text('PostUp = ip -6 rule add pref 31777 oif %i lookup 62117\n')
+        import io
+        import json
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with (
+            patch.object(guard, 'peer_state', return_value=('peer', NEW)),
+            patch.object(guard, 'traffic_works', return_value=True),
+            patch.object(guard, 'gemini_region', return_value='FIN'),
+            patch.object(guard, 'ipv6_policy_ok', return_value=True),
+            redirect_stdout(buf),
+        ):
+            rc = guard.report('warp-ai', self.config, 6, ('FIN',))
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data['ipv6_policy_ok'])
+        self.assertEqual(data['gemini_region_marker'], 'FIN')
