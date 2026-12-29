@@ -264,3 +264,21 @@ class GuardTest(unittest.TestCase):
         data = json.loads(buf.getvalue())
         self.assertTrue(data['ipv6_policy_ok'])
         self.assertEqual(data['gemini_region_marker'], 'FIN')
+
+    def test_traffic_works_rejects_slow_or_truncated_body(self):
+        with (
+            patch.object(guard, 'curl', side_effect=['warp=on', '204']),
+            patch.object(guard, 'curl_with_status', return_value=('x' * 1024, '200')),
+        ):
+            self.assertFalse(guard.traffic_works('warp', 4))
+        with (
+            patch.object(guard, 'curl', side_effect=['warp=on', '204']),
+            patch.object(guard, 'curl_with_status', return_value=('x' * guard.MIN_GOOGLE_BODY_BYTES, '200')),
+        ):
+            self.assertTrue(guard.traffic_works('warp', 4))
+        with (
+            patch.object(guard, 'curl', side_effect=['warp=off', '204']),
+            patch.object(guard, 'curl_with_status') as body_probe,
+        ):
+            self.assertTrue(guard.traffic_works())
+            body_probe.assert_not_called()

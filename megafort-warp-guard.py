@@ -29,6 +29,8 @@ SEED_ADDRESSES = (
 PORTS = (2408, 1701, 4500, 500)
 TRACE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
 GOOGLE_URL = 'https://www.google.com/generate_204'
+GOOGLE_BODY_URL = 'https://www.google.com/'
+MIN_GOOGLE_BODY_BYTES = 32768  # catches zombie warp tunnels stuck at low throughput
 GEMINI_URL = 'https://gemini.google.com/'
 GEMINI_REGION = re.compile(r',2,1,200,"([A-Z]{2,3})"')
 RETRY_DELAY = 240
@@ -143,16 +145,16 @@ def curl(url, *, interface=None, family=4, status_only=False):
     return result.stdout if result.returncode == 0 else ''
 
 
-def curl_with_status(url, *, interface=None, family=4):
+def curl_with_status(url, *, interface=None, family=4, connect_timeout=7, max_time=12):
     marker = '\n__HTTP_CODE__:'
     args = [
         'curl', '--disable', '--silent', '--noproxy', '*', f'-{family}',
-        '--connect-timeout', '7', '--max-time', '12',
+        '--connect-timeout', str(connect_timeout), '--max-time', str(max_time),
         '--write-out', f'{marker}%{{http_code}}',
     ]
     if interface:
         args += ['--interface', f'if!{interface}']
-    result = subprocess.run([*args, url], capture_output=True, text=True, errors='replace', timeout=15)
+    result = subprocess.run([*args, url], capture_output=True, text=True, errors='replace', timeout=max_time + 3)
     body, sep, code = result.stdout.rpartition(marker)
     if result.returncode != 0 or not sep:
         return '', ''
@@ -162,9 +164,16 @@ def curl_with_status(url, *, interface=None, family=4):
 def traffic_works(interface=None, family=4):
     expected = {'warp=on', 'warp=plus'} if interface else {'warp=off'}
     trace = curl(TRACE_URL, interface=interface, family=family)
-    return bool(expected.intersection(trace.splitlines())) and curl(
-        GOOGLE_URL, interface=interface, family=family, status_only=True
-    ) == '204'
+    if not (
+        bool(expected.intersection(trace.splitlines()))
+        and curl(GOOGLE_URL, interface=interface, family=family, status_only=True) == '204'
+    ):
+        return False
+    if interface:
+        body, code = curl_with_status(GOOGLE_BODY_URL, interface=interface, family=family, connect_timeout=4, max_time=5)
+        if code != '200' or len(body) < MIN_GOOGLE_BODY_BYTES:
+            return False
+    return True
 
 
 def gemini_probe(interface, family):
