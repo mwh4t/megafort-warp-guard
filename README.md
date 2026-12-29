@@ -46,6 +46,14 @@ sudo install -m 0644 10-keep-foreign-rules.conf /etc/systemd/networkd.conf.d/
 sudo systemctl reload-or-restart systemd-networkd
 ```
 
+## dual-stack и автоперерегистрация
+
+флаг `--dual-stack` восстанавливает `ip -6 rule` / `ip -6 route` и проверяет оба стека (`ipv6` и `ipv4`)
+
+флаг `--allow-reregister` (запрещён вместе с `--region`) включает перерегистрацию аккаунта через `wgcf` после 3 полных провалов перебора при рабочем прямом интернете, с cooldown 6ч, ротацией бэкапов и полным откатом при ошибке
+
+если в `--dual-stack` жив `ipv6`, но не проходит `ipv4`, после неудачного перебора ставится пауза 30 минут (`DEGRADED_RETRY_DELAY`), чтобы не дёргать рабочий туннель
+
 ## проверка
 
 ```sh

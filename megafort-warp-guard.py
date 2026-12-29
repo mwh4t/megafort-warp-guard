@@ -35,8 +35,10 @@ MIN_GOOGLE_BODY_BYTES = 32768  # catches zombie warp tunnels stuck at low throug
 GEMINI_URL = 'https://gemini.google.com/'
 GEMINI_REGION = re.compile(r',2,1,200,"([A-Z]{2,3})"')
 RETRY_DELAY = 240
+DEGRADED_RETRY_DELAY = 1800
 REREGISTER_FAIL_THRESHOLD = 3
 REREGISTER_COOLDOWN = 6 * 3600
+MAX_REREGISTER_BACKUPS = 3
 ENDPOINT_LINE = re.compile(r'^([ \t]*Endpoint[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
 PRIVATE_KEY_LINE = re.compile(r'^([ \t]*PrivateKey[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
 PUBLIC_KEY_LINE = re.compile(r'^([ \t]*PublicKey[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
@@ -170,15 +172,18 @@ def replace_global_ipv6(interface, new_addrs):
         subprocess.run(['ip', '-6', 'addr', 'add', addr, 'dev', interface], check=True, timeout=3, capture_output=True)
 
 
-def curl(url, *, interface=None, family=4, status_only=False):
-    args = ['curl', '--disable', '--silent', '--noproxy', '*', f'-{family}', '--connect-timeout', '7', '--max-time', '12']
+def curl(url, *, interface=None, family=4, status_only=False, connect_timeout=7, max_time=12):
+    args = [
+        'curl', '--disable', '--silent', '--noproxy', '*', f'-{family}',
+        '--connect-timeout', str(connect_timeout), '--max-time', str(max_time),
+    ]
     if interface:
         args += ['--interface', f'if!{interface}']
     if status_only:
         args += ['--output', '/dev/null', '--write-out', '%{http_code}']
     else:
         args.append('--fail')
-    result = subprocess.run([*args, url], capture_output=True, text=True, errors='replace', timeout=15)
+    result = subprocess.run([*args, url], capture_output=True, text=True, errors='replace', timeout=max_time + 3)
     return result.stdout if result.returncode == 0 else ''
 
 
@@ -198,16 +203,22 @@ def curl_with_status(url, *, interface=None, family=4, connect_timeout=7, max_ti
     return body, code.strip()
 
 
-def traffic_works(interface=None, family=4):
+def traffic_works(interface=None, family=4, *, connect_timeout=7, max_time=12):
     expected = {'warp=on', 'warp=plus'} if interface else {'warp=off'}
-    trace = curl(TRACE_URL, interface=interface, family=family)
+    trace = curl(TRACE_URL, interface=interface, family=family, connect_timeout=connect_timeout, max_time=max_time)
     if not (
         bool(expected.intersection(trace.splitlines()))
-        and curl(GOOGLE_URL, interface=interface, family=family, status_only=True) == '204'
+        and curl(
+            GOOGLE_URL, interface=interface, family=family, status_only=True,
+            connect_timeout=connect_timeout, max_time=max_time,
+        ) == '204'
     ):
         return False
     if interface:
-        body, code = curl_with_status(GOOGLE_BODY_URL, interface=interface, family=family, connect_timeout=4, max_time=5)
+        body, code = curl_with_status(
+            GOOGLE_BODY_URL, interface=interface, family=family,
+            connect_timeout=min(connect_timeout, 4), max_time=min(max_time, 5),
+        )
         if code != '200' or len(body) < MIN_GOOGLE_BODY_BYTES:
             return False
     return True
@@ -224,13 +235,16 @@ def gemini_region(interface, family):
     return marker[1] if marker else None
 
 
-def healthy(interface, family, regions, dual_stack=False):
+def healthy(interface, family, regions, dual_stack=False, *, connect_timeout=7, max_time=12):
     if dual_stack:
-        if not (traffic_works(interface, 6) and traffic_works(interface, 4)):
+        if not (
+            traffic_works(interface, 6, connect_timeout=connect_timeout, max_time=max_time)
+            and traffic_works(interface, 4, connect_timeout=connect_timeout, max_time=max_time)
+        ):
             return False
         probe_family = 6
     else:
-        if not traffic_works(interface, family):
+        if not traffic_works(interface, family, connect_timeout=connect_timeout, max_time=max_time):
             return False
         probe_family = family
     return not regions or gemini_region(interface, probe_family) in regions
@@ -289,7 +303,7 @@ def parse_wgcf_profile(text):
     }
 
 
-def apply_profile_to_config(previous, profile, endpoint, dual_stack=False):
+def apply_profile_to_config(previous, profile, endpoint, *, family=4, dual_stack=False):
     updated, count = PRIVATE_KEY_LINE.subn(lambda m: m[1] + profile['private_key'], previous, count=1)
     if count != 1:
         raise ValueError('Expected exactly one PrivateKey')
@@ -303,7 +317,7 @@ def apply_profile_to_config(previous, profile, endpoint, dual_stack=False):
     updated, count = ADDRESS_LINE.subn(lambda m: m[1] + addr_val, updated, count=1)
     if count != 1:
         raise ValueError('Expected exactly one Address')
-    allowed_val = '0.0.0.0/0, ::/0' if (dual_stack and profile['v6']) else '0.0.0.0/0, ::/0'
+    allowed_val = '0.0.0.0/0, ::/0' if (dual_stack and profile['v6']) else ('::/0' if family == 6 else '0.0.0.0/0')
     if ALLOWED_IPS_LINE.search(updated):
         updated = ALLOWED_IPS_LINE.sub(lambda m: m[1] + allowed_val, updated, count=1)
     return updated
@@ -324,6 +338,12 @@ def find_wgcf():
     return shutil.which('wgcf') or ('/usr/local/bin/wgcf' if Path('/usr/local/bin/wgcf').is_file() else None)
 
 
+def rotate_backups(state_dir, interface, keep=MAX_REREGISTER_BACKUPS):
+    backups = sorted(state_dir.glob(f'{interface}.conf.pre-reregister.*.bak'))
+    for stale in backups[:-keep]:
+        stale.unlink(missing_ok=True)
+
+
 def reregister_account(interface, config, state_dir, family=4, dual_stack=False):
     wgcf_bin = find_wgcf()
     if not wgcf_bin:
@@ -339,22 +359,28 @@ def reregister_account(interface, config, state_dir, family=4, dual_stack=False)
     old_peer, original = peer_state(interface)
     old_v6 = current_global_ipv6(interface) if (dual_stack or family == 6) else []
 
-    backup_path = state_dir / f'{interface}.conf.pre-reregister.{int(time.time())}.bak'
-    write_atomic(backup_path, previous_config, 0o600)
-
     reregister_marker = state_dir / f'{interface}.last-reregister'
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        subprocess.run([wgcf_bin, 'register', '--accept-tos'], cwd=tmp, check=True, timeout=30, capture_output=True)
-        subprocess.run([wgcf_bin, 'generate'], cwd=tmp, check=True, timeout=30, capture_output=True)
-        profile_text = (tmp / 'wgcf-profile.conf').read_text(encoding='utf-8')
-        account_text = (tmp / 'wgcf-account.toml').read_text(encoding='utf-8')
-        profile = parse_wgcf_profile(profile_text)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            subprocess.run([wgcf_bin, 'register', '--accept-tos'], cwd=tmp, check=True, timeout=30, capture_output=True)
+            subprocess.run([wgcf_bin, 'generate'], cwd=tmp, check=True, timeout=30, capture_output=True)
+            profile_text = (tmp / 'wgcf-profile.conf').read_text(encoding='utf-8')
+            account_text = (tmp / 'wgcf-account.toml').read_text(encoding='utf-8')
+            profile = parse_wgcf_profile(profile_text)
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        reregister_marker.touch()
+        print(f'wgcf registration failed: {type(exc).__name__}', file=sys.stderr)
+        return False
 
     if (dual_stack or family == 6) and not profile['v6']:
         reregister_marker.touch()
         print('New wgcf profile missing IPv6 address; keeping old account', file=sys.stderr)
         return False
+
+    backup_path = state_dir / f'{interface}.conf.pre-reregister.{int(time.time())}.bak'
+    write_atomic(backup_path, previous_config, 0o600)
+    rotate_backups(state_dir, interface)
 
     applied = False
     new_peer = profile['public_key']
@@ -378,13 +404,16 @@ def reregister_account(interface, config, state_dir, family=4, dual_stack=False)
         search_endpoints = list(dict.fromkeys([original, *candidates()]))
         for endpoint in search_endpoints:
             set_endpoint(interface, new_peer, endpoint)
-            if not healthy(interface, family, (), dual_stack=dual_stack):
+            if not healthy(interface, family, (), dual_stack=dual_stack, connect_timeout=4, max_time=7):
                 continue
             current = peer_state(interface)
             if current == (new_peer, endpoint):
-                updated_config = apply_profile_to_config(previous_config, profile, endpoint, dual_stack=dual_stack)
+                updated_config = apply_profile_to_config(
+                    previous_config, profile, endpoint, family=family, dual_stack=dual_stack,
+                )
                 write_atomic(config, updated_config, metadata.st_mode & 0o777, metadata.st_uid, metadata.st_gid)
-                account_path = config.parent / 'wgcf-account.toml'
+                account_name = 'wgcf-account.toml' if interface == 'warp' else f'wgcf-account-{interface}.toml'
+                account_path = config.parent / account_name
                 write_atomic(account_path, account_text, 0o600, metadata.st_uid, metadata.st_gid)
                 reregister_marker.touch()
                 applied = True
@@ -408,7 +437,13 @@ def reregister_account(interface, config, state_dir, family=4, dual_stack=False)
             else:
                 set_endpoint(interface, old_peer, original)
             if dual_stack or family == 6:
-                replace_global_ipv6(interface, old_v6)
+                restore_v6 = old_v6
+                if not restore_v6:
+                    try:
+                        restore_v6 = parse_wgcf_profile(previous_config)['v6']
+                    except ValueError:
+                        restore_v6 = []
+                replace_global_ipv6(interface, restore_v6)
                 ensure_ipv6_routing(interface, config)
     print(f'WARP auto-reregister failed verification on {interface}; restored old account', file=sys.stderr)
     return False
@@ -418,15 +453,25 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
     if family == 6 or dual_stack:
         ensure_ipv6_routing(interface, config)
     retry_marker = state_dir / f'{interface}.last-failed-search'
+    degraded_marker = state_dir / f'{interface}.last-degraded-search'
     fail_counter = state_dir / f'{interface}.failed-searches'
     reregister_marker = state_dir / f'{interface}.last-reregister'
     for _ in range(2):
         if healthy(interface, family, regions, dual_stack=dual_stack):
             retry_marker.unlink(missing_ok=True)
+            degraded_marker.unlink(missing_ok=True)
             fail_counter.unlink(missing_ok=True)
             return 0
     if retry_marker.exists() and time.time() - retry_marker.stat().st_mtime < RETRY_DELAY:
         print('Verified endpoint search will retry after the cooldown', file=sys.stderr)
+        return 1
+    if (
+        dual_stack
+        and degraded_marker.exists()
+        and time.time() - degraded_marker.stat().st_mtime < DEGRADED_RETRY_DELAY
+        and traffic_works(interface, 6)
+    ):
+        print('IPv6 tunnel is alive; deferring degraded IPv4 endpoint search', file=sys.stderr)
         return 1
     if not traffic_works():
         print('Direct probes also failed; WARP endpoint left alone', file=sys.stderr)
@@ -438,6 +483,7 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
             print('Direct Gemini probe returned 200 without region marker; WARP endpoint left alone', file=sys.stderr)
             return 1
 
+    v6_was_alive = traffic_works(interface, 6) if dual_stack else False
     peer, original = peer_state(interface)
     selected = None
     try:
@@ -445,19 +491,20 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
             if endpoint == original:
                 continue
             set_endpoint(interface, peer, endpoint)
-            if not healthy(interface, family, regions, dual_stack=dual_stack):
+            if not healthy(interface, family, regions, dual_stack=dual_stack, connect_timeout=4, max_time=7):
                 continue
             current = peer_state(interface)
             # retry once if an in-flight packet roamed the peer back to the old endpoint
             if current == (peer, original):
                 set_endpoint(interface, peer, endpoint)
-                if not healthy(interface, family, regions, dual_stack=dual_stack):
+                if not healthy(interface, family, regions, dual_stack=dual_stack, connect_timeout=4, max_time=7):
                     continue
                 current = peer_state(interface)
             if current == (peer, endpoint):
                 persist_endpoint(config, endpoint)
                 selected = endpoint
                 retry_marker.unlink(missing_ok=True)
+                degraded_marker.unlink(missing_ok=True)
                 fail_counter.unlink(missing_ok=True)
                 print(f'WARP recovered: {original} -> {endpoint} (egress verified)')
                 return 0
@@ -475,9 +522,12 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
     ):
         if reregister_account(interface, config, state_dir, family=family, dual_stack=dual_stack):
             retry_marker.unlink(missing_ok=True)
+            degraded_marker.unlink(missing_ok=True)
             fail_counter.unlink(missing_ok=True)
             return 0
     retry_marker.touch()
+    if dual_stack and v6_was_alive:
+        degraded_marker.touch()
     print(f'No verified WARP endpoint found; restored {original} (failed searches: {fails})', file=sys.stderr)
     return 1
 

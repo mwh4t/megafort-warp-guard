@@ -24,7 +24,7 @@ class GuardTest(unittest.TestCase):
     def test_healthy_leaves_peer_alone(self):
         with patch.object(guard, 'traffic_works', return_value=True) as probe, patch.object(guard, 'set_endpoint') as set_:
             self.assertEqual(guard.recover('wan', self.config, self.state, 6), 0)
-            probe.assert_called_once_with('wan', 6)
+            probe.assert_called_once_with('wan', 6, connect_timeout=7, max_time=12)
             set_.assert_not_called()
 
     def test_direct_failure_leaves_peer_alone(self):
@@ -295,7 +295,10 @@ class GuardTest(unittest.TestCase):
         ):
             self.assertEqual(guard.recover('warp', self.config, self.state, dual_stack=True), 0)
             ensure_.assert_called_once_with('warp', self.config)
-            self.assertEqual(probe.call_args_list, [call('warp', 6), call('warp', 4)])
+            self.assertEqual(
+                probe.call_args_list,
+                [call('warp', 6, connect_timeout=7, max_time=12), call('warp', 4, connect_timeout=7, max_time=12)],
+            )
             set_.assert_not_called()
 
     def test_dual_stack_report_includes_v4_v6_and_policy(self):
@@ -410,3 +413,117 @@ class GuardTest(unittest.TestCase):
         self.assertIn('oldkey=', self.config.read_text())
         self.assertTrue((self.state / 'warp.last-reregister').exists())
         self.assertTrue(list(self.state.glob('warp.conf.pre-reregister.*.bak')))
+
+    def test_apply_profile_to_config_allowed_ips_by_mode(self):
+        base = (
+            '[Interface]\nPrivateKey = old=\nAddress = 172.16.0.2/32\n'
+            '[Peer]\nPublicKey = oldp=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:2408\n'
+        )
+        profile_v4 = {'private_key': 'new=', 'public_key': 'newp=', 'v4': ['172.16.0.2/32'], 'v6': [], 'addresses': ['172.16.0.2/32']}
+        profile_dual = {
+            'private_key': 'new=', 'public_key': 'newp=',
+            'v4': ['172.16.0.2/32'], 'v6': ['2606:4700:110::2/128'],
+            'addresses': ['172.16.0.2/32', '2606:4700:110::2/128'],
+        }
+        out_v4 = guard.apply_profile_to_config(base, profile_v4, NEW, family=4, dual_stack=False)
+        self.assertIn('AllowedIPs = 0.0.0.0/0\n', out_v4)
+        out_v6 = guard.apply_profile_to_config(base, profile_dual, NEW, family=6, dual_stack=False)
+        self.assertIn('AllowedIPs = ::/0\n', out_v6)
+        out_dual = guard.apply_profile_to_config(base, profile_dual, NEW, family=4, dual_stack=True)
+        self.assertIn('AllowedIPs = 0.0.0.0/0, ::/0\n', out_dual)
+
+    def test_reregister_wgcf_error_sets_cooldown_without_backup(self):
+        self.config.write_text(
+            '[Interface]\nPrivateKey = oldkey=\nAddress = 172.16.0.2/32, 2606:4700:110::1/128\n'
+            f'[Peer]\nPublicKey = oldpeer=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {OLD}\n'
+        )
+        with (
+            patch.object(guard, 'find_wgcf', return_value='/usr/bin/wgcf'),
+            patch.object(guard, 'peer_state', return_value=('oldpeer=', OLD)),
+            patch.object(guard, 'current_global_ipv6', return_value=['2606:4700:110::1/128']),
+            patch.object(guard.subprocess, 'run', side_effect=guard.subprocess.CalledProcessError(1, 'wgcf')),
+        ):
+            ok = guard.reregister_account('warp', self.config, self.state, dual_stack=True)
+        self.assertFalse(ok)
+        self.assertTrue((self.state / 'warp.last-reregister').exists())
+        self.assertEqual(list(self.state.glob('warp.conf.pre-reregister.*.bak')), [])
+
+    def test_degraded_retry_delay_protects_live_ipv6(self):
+        self.config.write_text(
+            '[Interface]\nPostUp = ip -6 rule add pref 31778 oif %i lookup 62118\n'
+            f'[Peer]\nEndpoint = {OLD}\n'
+        )
+        degraded = self.state / 'warp.last-degraded-search'
+        # healthy() fails (v6=True, v4=False) x2, then degraded check sees v6=True and skips search
+        with (
+            patch.object(guard, 'ensure_ipv6_routing'),
+            patch.object(guard, 'traffic_works', side_effect=[True, False, True, False, True]),
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            degraded.touch()
+            rc = guard.recover('warp', self.config, self.state, dual_stack=True)
+        self.assertEqual(rc, 1)
+        set_.assert_not_called()
+
+        # when marker is absent, search runs and touches degraded marker on failure while v6 was alive
+        degraded.unlink()
+        with (
+            patch.object(guard, 'ensure_ipv6_routing'),
+            patch.object(guard, 'healthy', return_value=False),
+            patch.object(guard, 'traffic_works', return_value=True),
+            patch.object(guard, 'peer_state', return_value=('peer', OLD)),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            rc = guard.recover('warp', self.config, self.state, dual_stack=True)
+        self.assertEqual(rc, 1)
+        self.assertTrue(degraded.exists())
+        self.assertEqual(set_.call_args_list, [call('warp', 'peer', NEW), call('warp', 'peer', OLD)])
+
+    def test_rotate_backups_and_per_interface_account_path(self):
+        for ts in (1, 2, 3, 4, 5):
+            (self.state / f'warp.conf.pre-reregister.{ts}.bak').write_text(str(ts))
+        guard.rotate_backups(self.state, 'warp')
+        kept = sorted(p.name for p in self.state.glob('warp.conf.pre-reregister.*.bak'))
+        self.assertEqual(
+            kept,
+            [
+                'warp.conf.pre-reregister.3.bak',
+                'warp.conf.pre-reregister.4.bak',
+                'warp.conf.pre-reregister.5.bak',
+            ],
+        )
+
+        alt_cfg = self.state / 'warp-alt.conf'
+        alt_cfg.write_text(
+            '[Interface]\nPrivateKey = oldkey=\nAddress = 172.16.0.2/32, 2606:4700:110::1/128\n'
+            f'[Peer]\nPublicKey = oldpeer=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {OLD}\n'
+        )
+        alt_cfg.chmod(0o600)
+        fake_profile = (
+            '[Interface]\nPrivateKey = newkey=\nAddress = 172.16.0.2/32, 2606:4700:110::2/128\n'
+            '[Peer]\nPublicKey = oldpeer=\nEndpoint = engage.cloudflareclient.com:2408\n'
+        )
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == '/usr/bin/wgcf' and cmd[1] == 'generate':
+                (Path(kwargs['cwd']) / 'wgcf-profile.conf').write_text(fake_profile)
+                (Path(kwargs['cwd']) / 'wgcf-account.toml').write_text('device_id = "alt"\n')
+            return guard.subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            patch.object(guard, 'find_wgcf', return_value='/usr/bin/wgcf'),
+            patch.object(guard, 'peer_state', side_effect=[('oldpeer=', OLD), ('oldpeer=', OLD)]),
+            patch.object(guard, 'current_global_ipv6', return_value=['2606:4700:110::1/128']),
+            patch.object(guard, 'set_private_key'),
+            patch.object(guard, 'replace_global_ipv6'),
+            patch.object(guard, 'ensure_ipv6_routing'),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint'),
+            patch.object(guard, 'healthy', return_value=True),
+            patch.object(guard.subprocess, 'run', side_effect=fake_run),
+        ):
+            ok = guard.reregister_account('warp-alt', alt_cfg, self.state, dual_stack=True)
+        self.assertTrue(ok)
+        self.assertTrue((self.state / 'wgcf-account-warp-alt.toml').exists())
+        self.assertFalse((self.state / 'wgcf-account.toml').exists())
