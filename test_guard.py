@@ -282,3 +282,131 @@ class GuardTest(unittest.TestCase):
         ):
             self.assertTrue(guard.traffic_works())
             body_probe.assert_not_called()
+
+    def test_dual_stack_recover_ensures_ipv6_and_checks_both_families(self):
+        self.config.write_text(
+            '[Interface]\nPostUp = ip -6 rule add pref 31778 oif %i lookup 62118\n'
+            f'[Peer]\nEndpoint = {OLD}\n'
+        )
+        with (
+            patch.object(guard, 'ensure_ipv6_routing', return_value=True) as ensure_,
+            patch.object(guard, 'traffic_works', side_effect=[True, True]) as probe,
+            patch.object(guard, 'set_endpoint') as set_,
+        ):
+            self.assertEqual(guard.recover('warp', self.config, self.state, dual_stack=True), 0)
+            ensure_.assert_called_once_with('warp', self.config)
+            self.assertEqual(probe.call_args_list, [call('warp', 6), call('warp', 4)])
+            set_.assert_not_called()
+
+    def test_dual_stack_report_includes_v4_v6_and_policy(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        self.config.write_text('PostUp = ip -6 rule add pref 31778 oif %i lookup 62118\n')
+        buf = io.StringIO()
+        with (
+            patch.object(guard, 'peer_state', return_value=('peer', NEW)),
+            patch.object(guard, 'traffic_works', side_effect=[True, False]),
+            patch.object(guard, 'gemini_region', return_value='DEU'),
+            patch.object(guard, 'ipv6_policy_ok', return_value=True),
+            redirect_stdout(buf),
+        ):
+            rc = guard.report('warp', self.config, 4, (), dual_stack=True)
+        self.assertEqual(rc, 1)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data['warp_v4_verified'])
+        self.assertFalse(data['warp_v6_verified'])
+        self.assertFalse(data['warp_verified'])
+        self.assertTrue(data['ipv6_policy_ok'])
+        self.assertEqual(data['ipv'], 'dual')
+
+    def test_failed_search_counter_increments_and_resets(self):
+        counter = self.state / 'wan.failed-searches'
+        with (
+            patch.object(guard, 'traffic_works', side_effect=[False, False, True, False]),
+            patch.object(guard, 'peer_state', return_value=('peer', OLD)),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint'),
+        ):
+            self.assertEqual(guard.recover('wan', self.config, self.state), 1)
+        self.assertEqual(guard.read_fail_count(counter), 1)
+        with patch.object(guard, 'traffic_works', return_value=True):
+            self.assertEqual(guard.recover('wan', self.config, self.state), 0)
+        self.assertFalse(counter.exists())
+
+    def test_reregister_triggers_on_third_failure_and_respects_cooldown(self):
+        counter = self.state / 'wan.failed-searches'
+        guard.write_fail_count(counter, 2)
+        with (
+            patch.object(guard, 'traffic_works', side_effect=[False, False, True, False]),
+            patch.object(guard, 'peer_state', return_value=('peer', OLD)),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint'),
+            patch.object(guard, 'reregister_account', return_value=True) as rereg,
+        ):
+            rc = guard.recover('wan', self.config, self.state, allow_reregister=True)
+        self.assertEqual(rc, 0)
+        rereg.assert_called_once()
+        self.assertFalse(counter.exists())
+
+        guard.write_fail_count(counter, 5)
+        (self.state / 'wan.last-reregister').touch()
+        with (
+            patch.object(guard, 'traffic_works', side_effect=[False, False, True, False]),
+            patch.object(guard, 'peer_state', return_value=('peer', OLD)),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint'),
+            patch.object(guard, 'reregister_account') as rereg,
+        ):
+            rc = guard.recover('wan', self.config, self.state, allow_reregister=True)
+        self.assertEqual(rc, 1)
+        rereg.assert_not_called()
+
+    def test_reregister_forbidden_with_region_flag(self):
+        with (
+            patch.object(guard.sys, 'argv', ['guard', '--allow-reregister', '--region', 'FIN']),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            guard.main()
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_reregister_account_rolls_back_on_verification_failure(self):
+        self.config.write_text(
+            '[Interface]\nPrivateKey = oldkey=\nAddress = 172.16.0.2/32, 2606:4700:110::1/128\nMTU = 1280\nTable = off\n'
+            'PostUp = ip -6 rule add pref 31778 oif %i lookup 62118\n'
+            f'[Peer]\nPublicKey = oldpeer=\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {OLD}\n'
+        )
+        fake_profile = (
+            '[Interface]\nPrivateKey = newkey=\nAddress = 172.16.0.2/32, 2606:4700:110::2/128\n'
+            f'[Peer]\nPublicKey = oldpeer=\nEndpoint = engage.cloudflareclient.com:2408\n'
+        )
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == '/usr/bin/wgcf' and cmd[1] == 'generate':
+                (Path(kwargs['cwd']) / 'wgcf-profile.conf').write_text(fake_profile)
+                (Path(kwargs['cwd']) / 'wgcf-account.toml').write_text('device_id = "new"\n')
+            return guard.subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            patch.object(guard, 'find_wgcf', return_value='/usr/bin/wgcf'),
+            patch.object(guard, 'peer_state', return_value=('oldpeer=', OLD)),
+            patch.object(guard, 'current_global_ipv6', return_value=['2606:4700:110::1/128']),
+            patch.object(guard, 'set_private_key') as set_priv,
+            patch.object(guard, 'replace_global_ipv6') as rep_v6,
+            patch.object(guard, 'ensure_ipv6_routing'),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint') as set_ep,
+            patch.object(guard, 'healthy', return_value=False),
+            patch.object(guard.subprocess, 'run', side_effect=fake_run),
+        ):
+            ok = guard.reregister_account('warp', self.config, self.state, dual_stack=True)
+        self.assertFalse(ok)
+        self.assertEqual(set_priv.call_args_list, [call('warp', 'newkey='), call('warp', 'oldkey=')])
+        self.assertEqual(
+            rep_v6.call_args_list,
+            [call('warp', ['2606:4700:110::2/128']), call('warp', ['2606:4700:110::1/128'])],
+        )
+        self.assertEqual(set_ep.call_args_list[-1], call('warp', 'oldpeer=', OLD))
+        self.assertIn('oldkey=', self.config.read_text())
+        self.assertTrue((self.state / 'warp.last-reregister').exists())
+        self.assertTrue(list(self.state.glob('warp.conf.pre-reregister.*.bak')))

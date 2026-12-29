@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -34,7 +35,13 @@ MIN_GOOGLE_BODY_BYTES = 32768  # catches zombie warp tunnels stuck at low throug
 GEMINI_URL = 'https://gemini.google.com/'
 GEMINI_REGION = re.compile(r',2,1,200,"([A-Z]{2,3})"')
 RETRY_DELAY = 240
+REREGISTER_FAIL_THRESHOLD = 3
+REREGISTER_COOLDOWN = 6 * 3600
 ENDPOINT_LINE = re.compile(r'^([ \t]*Endpoint[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
+PRIVATE_KEY_LINE = re.compile(r'^([ \t]*PrivateKey[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
+PUBLIC_KEY_LINE = re.compile(r'^([ \t]*PublicKey[ \t]*=[ \t]*)([^\s#]+)(?=[ \t]*(?:#|$))', re.MULTILINE)
+ADDRESS_LINE = re.compile(r'^([ \t]*Address[ \t]*=[ \t]*)([^\r\n#]+)', re.MULTILINE)
+ALLOWED_IPS_LINE = re.compile(r'^([ \t]*AllowedIPs[ \t]*=[ \t]*)([^\r\n#]+)', re.MULTILINE)
 POSTUP_LINE = re.compile(r'^[ \t]*PostUp[ \t]*=[ \t]*(.+)$', re.MULTILINE)
 
 
@@ -133,6 +140,36 @@ def set_endpoint(interface, peer, endpoint):
     subprocess.run(['wg', 'set', interface, 'peer', peer, 'endpoint', endpoint], check=True, timeout=3, capture_output=True)
 
 
+def set_private_key(interface, private_key):
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', delete=False) as temp:
+        try:
+            os.fchmod(temp.fileno(), 0o600)
+            temp.write(private_key.strip() + '\n')
+            temp.flush()
+            subprocess.run(['wg', 'set', interface, 'private-key', temp.name], check=True, timeout=3, capture_output=True)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+
+
+def current_global_ipv6(interface):
+    out = subprocess.check_output(
+        ['ip', '-6', '-o', 'addr', 'show', 'dev', interface, 'scope', 'global'],
+        text=True, timeout=3, env={**os.environ, 'LC_ALL': 'C'},
+    )
+    addrs = []
+    for line in out.splitlines():
+        match = re.search(r'\binet6\s+(\S+)', line)
+        if match:
+            addrs.append(match[1])
+    return addrs
+
+
+def replace_global_ipv6(interface, new_addrs):
+    subprocess.run(['ip', '-6', 'addr', 'flush', 'dev', interface, 'scope', 'global'], check=True, timeout=3, capture_output=True)
+    for addr in new_addrs:
+        subprocess.run(['ip', '-6', 'addr', 'add', addr, 'dev', interface], check=True, timeout=3, capture_output=True)
+
+
 def curl(url, *, interface=None, family=4, status_only=False):
     args = ['curl', '--disable', '--silent', '--noproxy', '*', f'-{family}', '--connect-timeout', '7', '--max-time', '12']
     if interface:
@@ -187,8 +224,16 @@ def gemini_region(interface, family):
     return marker[1] if marker else None
 
 
-def healthy(interface, family, regions):
-    return traffic_works(interface, family) and (not regions or gemini_region(interface, family) in regions)
+def healthy(interface, family, regions, dual_stack=False):
+    if dual_stack:
+        if not (traffic_works(interface, 6) and traffic_works(interface, 4)):
+            return False
+        probe_family = 6
+    else:
+        if not traffic_works(interface, family):
+            return False
+        probe_family = family
+    return not regions or gemini_region(interface, probe_family) in regions
 
 
 def candidates():
@@ -201,17 +246,13 @@ def candidates():
     return [f'{address}:{port}' for address in unique_addresses[:6] for port in PORTS]
 
 
-def persist_endpoint(path, endpoint):
-    previous = path.read_text(encoding='utf-8')
-    metadata = path.stat()
-    updated, count = ENDPOINT_LINE.subn(lambda match: match[1] + endpoint, previous)
-    if count != 1:
-        raise ValueError('Expected exactly one Endpoint')
+def write_atomic(path, content, mode=0o600, uid=None, gid=None):
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as temp:
         try:
-            os.fchmod(temp.fileno(), metadata.st_mode & 0o777)
-            os.fchown(temp.fileno(), metadata.st_uid, metadata.st_gid)
-            temp.write(updated)
+            os.fchmod(temp.fileno(), mode)
+            if uid is not None and gid is not None:
+                os.fchown(temp.fileno(), uid, gid)
+            temp.write(content)
             temp.flush()
             os.fsync(temp.fileno())
             os.replace(temp.name, path)
@@ -219,13 +260,170 @@ def persist_endpoint(path, endpoint):
             Path(temp.name).unlink(missing_ok=True)
 
 
-def recover(interface, config, state_dir, family=4, regions=()):
-    if family == 6:
+def persist_endpoint(path, endpoint):
+    previous = path.read_text(encoding='utf-8')
+    metadata = path.stat()
+    updated, count = ENDPOINT_LINE.subn(lambda match: match[1] + endpoint, previous)
+    if count != 1:
+        raise ValueError('Expected exactly one Endpoint')
+    write_atomic(path, updated, metadata.st_mode & 0o777, metadata.st_uid, metadata.st_gid)
+
+
+def parse_wgcf_profile(text):
+    priv = PRIVATE_KEY_LINE.search(text)
+    pub = PUBLIC_KEY_LINE.search(text)
+    addr = ADDRESS_LINE.search(text)
+    if not (priv and pub and addr):
+        raise ValueError('Incomplete wgcf profile')
+    addresses = [part.strip() for part in addr[2].split(',') if part.strip()]
+    v4 = [a for a in addresses if ':' not in a]
+    v6 = [a for a in addresses if ':' in a]
+    if not v4:
+        raise ValueError('wgcf profile missing IPv4 address')
+    return {
+        'private_key': priv[2].strip(),
+        'public_key': pub[2].strip(),
+        'v4': v4,
+        'v6': v6,
+        'addresses': addresses,
+    }
+
+
+def apply_profile_to_config(previous, profile, endpoint, dual_stack=False):
+    updated, count = PRIVATE_KEY_LINE.subn(lambda m: m[1] + profile['private_key'], previous, count=1)
+    if count != 1:
+        raise ValueError('Expected exactly one PrivateKey')
+    updated, count = PUBLIC_KEY_LINE.subn(lambda m: m[1] + profile['public_key'], updated, count=1)
+    if count != 1:
+        raise ValueError('Expected exactly one PublicKey')
+    updated, count = ENDPOINT_LINE.subn(lambda m: m[1] + endpoint, updated, count=1)
+    if count != 1:
+        raise ValueError('Expected exactly one Endpoint')
+    addr_val = ', '.join(profile['addresses'])
+    updated, count = ADDRESS_LINE.subn(lambda m: m[1] + addr_val, updated, count=1)
+    if count != 1:
+        raise ValueError('Expected exactly one Address')
+    allowed_val = '0.0.0.0/0, ::/0' if (dual_stack and profile['v6']) else '0.0.0.0/0, ::/0'
+    if ALLOWED_IPS_LINE.search(updated):
+        updated = ALLOWED_IPS_LINE.sub(lambda m: m[1] + allowed_val, updated, count=1)
+    return updated
+
+
+def read_fail_count(path):
+    try:
+        return max(0, int(path.read_text(encoding='utf-8').strip()))
+    except (OSError, ValueError):
+        return 0
+
+
+def write_fail_count(path, count):
+    write_atomic(path, f'{count}\n', 0o600)
+
+
+def find_wgcf():
+    return shutil.which('wgcf') or ('/usr/local/bin/wgcf' if Path('/usr/local/bin/wgcf').is_file() else None)
+
+
+def reregister_account(interface, config, state_dir, family=4, dual_stack=False):
+    wgcf_bin = find_wgcf()
+    if not wgcf_bin:
+        print('wgcf binary not found; skipping auto-reregister', file=sys.stderr)
+        return False
+    previous_config = config.read_text(encoding='utf-8')
+    metadata = config.stat()
+    old_priv_match = PRIVATE_KEY_LINE.search(previous_config)
+    if not old_priv_match:
+        print('Could not parse old PrivateKey; skipping auto-reregister', file=sys.stderr)
+        return False
+    old_priv = old_priv_match[2].strip()
+    old_peer, original = peer_state(interface)
+    old_v6 = current_global_ipv6(interface) if (dual_stack or family == 6) else []
+
+    backup_path = state_dir / f'{interface}.conf.pre-reregister.{int(time.time())}.bak'
+    write_atomic(backup_path, previous_config, 0o600)
+
+    reregister_marker = state_dir / f'{interface}.last-reregister'
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        subprocess.run([wgcf_bin, 'register', '--accept-tos'], cwd=tmp, check=True, timeout=30, capture_output=True)
+        subprocess.run([wgcf_bin, 'generate'], cwd=tmp, check=True, timeout=30, capture_output=True)
+        profile_text = (tmp / 'wgcf-profile.conf').read_text(encoding='utf-8')
+        account_text = (tmp / 'wgcf-account.toml').read_text(encoding='utf-8')
+        profile = parse_wgcf_profile(profile_text)
+
+    if (dual_stack or family == 6) and not profile['v6']:
+        reregister_marker.touch()
+        print('New wgcf profile missing IPv6 address; keeping old account', file=sys.stderr)
+        return False
+
+    applied = False
+    new_peer = profile['public_key']
+    try:
+        set_private_key(interface, profile['private_key'])
+        if new_peer != old_peer:
+            subprocess.run(
+                ['wg', 'set', interface, 'peer', old_peer, 'remove'],
+                check=True, timeout=3, capture_output=True,
+            )
+            allowed = '0.0.0.0/0,::/0' if (dual_stack or family == 6) else '0.0.0.0/0'
+            subprocess.run(
+                ['wg', 'set', interface, 'peer', new_peer, 'allowed-ips', allowed, 'persistent-keepalive', '25',
+                 'endpoint', original],
+                check=True, timeout=3, capture_output=True,
+            )
+        if dual_stack or family == 6:
+            replace_global_ipv6(interface, profile['v6'])
+            ensure_ipv6_routing(interface, config)
+
+        search_endpoints = list(dict.fromkeys([original, *candidates()]))
+        for endpoint in search_endpoints:
+            set_endpoint(interface, new_peer, endpoint)
+            if not healthy(interface, family, (), dual_stack=dual_stack):
+                continue
+            current = peer_state(interface)
+            if current == (new_peer, endpoint):
+                updated_config = apply_profile_to_config(previous_config, profile, endpoint, dual_stack=dual_stack)
+                write_atomic(config, updated_config, metadata.st_mode & 0o777, metadata.st_uid, metadata.st_gid)
+                account_path = config.parent / 'wgcf-account.toml'
+                write_atomic(account_path, account_text, 0o600, metadata.st_uid, metadata.st_gid)
+                reregister_marker.touch()
+                applied = True
+                print(f'WARP account re-registered on {interface}: endpoint {endpoint} (backup {backup_path.name})')
+                return True
+    finally:
+        if not applied:
+            reregister_marker.touch()
+            set_private_key(interface, old_priv)
+            if new_peer != old_peer:
+                subprocess.run(
+                    ['wg', 'set', interface, 'peer', new_peer, 'remove'],
+                    check=False, timeout=3, capture_output=True,
+                )
+                allowed = '0.0.0.0/0,::/0' if (dual_stack or family == 6) else '0.0.0.0/0'
+                subprocess.run(
+                    ['wg', 'set', interface, 'peer', old_peer, 'allowed-ips', allowed, 'persistent-keepalive', '25',
+                     'endpoint', original],
+                    check=False, timeout=3, capture_output=True,
+                )
+            else:
+                set_endpoint(interface, old_peer, original)
+            if dual_stack or family == 6:
+                replace_global_ipv6(interface, old_v6)
+                ensure_ipv6_routing(interface, config)
+    print(f'WARP auto-reregister failed verification on {interface}; restored old account', file=sys.stderr)
+    return False
+
+
+def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=False, allow_reregister=False):
+    if family == 6 or dual_stack:
         ensure_ipv6_routing(interface, config)
     retry_marker = state_dir / f'{interface}.last-failed-search'
+    fail_counter = state_dir / f'{interface}.failed-searches'
+    reregister_marker = state_dir / f'{interface}.last-reregister'
     for _ in range(2):
-        if healthy(interface, family, regions):
+        if healthy(interface, family, regions, dual_stack=dual_stack):
             retry_marker.unlink(missing_ok=True)
+            fail_counter.unlink(missing_ok=True)
             return 0
     if retry_marker.exists() and time.time() - retry_marker.stat().st_mtime < RETRY_DELAY:
         print('Verified endpoint search will retry after the cooldown', file=sys.stderr)
@@ -247,26 +445,40 @@ def recover(interface, config, state_dir, family=4, regions=()):
             if endpoint == original:
                 continue
             set_endpoint(interface, peer, endpoint)
-            if not healthy(interface, family, regions):
+            if not healthy(interface, family, regions, dual_stack=dual_stack):
                 continue
             current = peer_state(interface)
             # retry once if an in-flight packet roamed the peer back to the old endpoint
             if current == (peer, original):
                 set_endpoint(interface, peer, endpoint)
-                if not healthy(interface, family, regions):
+                if not healthy(interface, family, regions, dual_stack=dual_stack):
                     continue
                 current = peer_state(interface)
             if current == (peer, endpoint):
                 persist_endpoint(config, endpoint)
                 selected = endpoint
                 retry_marker.unlink(missing_ok=True)
+                fail_counter.unlink(missing_ok=True)
                 print(f'WARP recovered: {original} -> {endpoint} (egress verified)')
                 return 0
     finally:
         if selected is None:
             set_endpoint(interface, peer, original)
+
+    fails = read_fail_count(fail_counter) + 1
+    write_fail_count(fail_counter, fails)
+    if (
+        allow_reregister
+        and not regions
+        and fails >= REREGISTER_FAIL_THRESHOLD
+        and (not reregister_marker.exists() or time.time() - reregister_marker.stat().st_mtime >= REREGISTER_COOLDOWN)
+    ):
+        if reregister_account(interface, config, state_dir, family=family, dual_stack=dual_stack):
+            retry_marker.unlink(missing_ok=True)
+            fail_counter.unlink(missing_ok=True)
+            return 0
     retry_marker.touch()
-    print(f'No verified WARP endpoint found; restored {original}', file=sys.stderr)
+    print(f'No verified WARP endpoint found; restored {original} (failed searches: {fails})', file=sys.stderr)
     return 1
 
 
@@ -274,8 +486,29 @@ def stop(_signum, _frame):
     raise SystemExit(143)
 
 
-def report(interface, config, family, regions):
+def report(interface, config, family, regions, *, dual_stack=False):
     _, endpoint = peer_state(interface)
+    if dual_stack:
+        v4_ok = traffic_works(interface, 4)
+        v6_ok = traffic_works(interface, 6)
+        works = v4_ok and v6_ok
+        probe_family = 6 if v6_ok else 4
+        marker = gemini_region(interface, probe_family) if (v4_ok or v6_ok) else None
+        payload = {
+            'interface': interface,
+            'endpoint': endpoint,
+            'ipv': 'dual',
+            'warp_v4_verified': v4_ok,
+            'warp_v6_verified': v6_ok,
+            'warp_verified': works,
+            'gemini_region_marker': marker,
+        }
+        policy_ok = ipv6_policy_ok(interface, config)
+        if policy_ok is not None:
+            payload['ipv6_policy_ok'] = policy_ok
+        print(json.dumps(payload))
+        return 0 if works and (not regions or marker in regions) else 1
+
     works = traffic_works(interface, family)
     marker = gemini_region(interface, family) if works else None
     payload = {'interface': interface, 'endpoint': endpoint, 'ipv': family, 'warp_verified': works,
@@ -296,6 +529,11 @@ def main():
         'STATE_DIRECTORY', '/var/lib/megafort-warp-guard'
     )))
     parser.add_argument('--family', type=int, choices=[4, 6], default=4, help='Address family for tunnel probes')
+    parser.add_argument('--dual-stack', action='store_true', help='Ensure IPv6 routing and verify both IPv4 and IPv6')
+    parser.add_argument(
+        '--allow-reregister', action='store_true',
+        help='Allow wgcf account re-registration after repeated failed searches (forbidden with --region)',
+    )
     parser.add_argument('--region', action='append', default=[], help='Require this Gemini region marker, repeatable')
     parser.add_argument('--status', action='store_true', help='Check the tunnel and report the Gemini region marker')
     args = parser.parse_args()
@@ -303,18 +541,28 @@ def main():
         parser.error('invalid interface name')
     if any(not re.fullmatch(r'[A-Z]{2,3}', region) for region in args.region):
         parser.error('invalid Gemini region marker')
+    if args.allow_reregister and args.region:
+        parser.error('--allow-reregister cannot be used with --region')
     config = args.config or Path('/etc/wireguard') / f'{args.interface}.conf'
     signal.signal(signal.SIGTERM, stop)
     try:
         if args.status:
-            return report(args.interface, config, args.family, args.region)
+            return report(args.interface, config, args.family, args.region, dual_stack=args.dual_stack)
         args.state_dir.mkdir(mode=0o700, exist_ok=True)
         with (args.state_dir / f'{args.interface}.lock').open('a', encoding='utf-8') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
-            return recover(args.interface, config, args.state_dir, args.family, args.region)
+            return recover(
+                args.interface,
+                config,
+                args.state_dir,
+                args.family,
+                args.region,
+                dual_stack=args.dual_stack,
+                allow_reregister=args.allow_reregister,
+            )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'WARP recovery stopped: {type(error).__name__}', file=sys.stderr)
         return 1
