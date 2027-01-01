@@ -512,7 +512,7 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
         if selected is None:
             set_endpoint(interface, peer, original)
 
-    if dual_stack and v6_was_alive and traffic_works(interface, 6):
+    if dual_stack and v6_was_alive and any(traffic_works(interface, 6) for _ in range(2)):
         fail_counter.unlink(missing_ok=True)
         degraded_marker.touch()
         print(f'WARP IPv4 degraded; IPv6 healthy on {original}, deferring next IPv4 search', file=sys.stderr)

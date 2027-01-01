@@ -467,13 +467,14 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         set_.assert_not_called()
 
-        # when marker is absent, search runs; live IPv6 stays green without retry_marker or reregister
+        # when marker is absent, search runs; live IPv6 stays green even if first post-restore check races handshake
         degraded.unlink()
         guard.write_fail_count(counter, 5)
         with (
             patch.object(guard, 'ensure_ipv6_routing'),
             patch.object(guard, 'healthy', return_value=False),
-            patch.object(guard, 'traffic_works', return_value=True),
+            # direct check (True), v6_was_alive (True), post-restore check #1 (False), #2 (True)
+            patch.object(guard, 'traffic_works', side_effect=[True, True, False, True]),
             patch.object(guard, 'peer_state', return_value=('peer', OLD)),
             patch.object(guard, 'candidates', return_value=[NEW]),
             patch.object(guard, 'set_endpoint') as set_,
