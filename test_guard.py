@@ -454,7 +454,9 @@ class GuardTest(unittest.TestCase):
             f'[Peer]\nEndpoint = {OLD}\n'
         )
         degraded = self.state / 'warp.last-degraded-search'
-        # healthy() fails (v6=True, v4=False) x2, then degraded check sees v6=True and skips search
+        retry = self.state / 'warp.last-failed-search'
+        counter = self.state / 'warp.failed-searches'
+        # healthy() fails (v6=True, v4=False) x2, then degraded check sees v6=True and returns 0
         with (
             patch.object(guard, 'ensure_ipv6_routing'),
             patch.object(guard, 'traffic_works', side_effect=[True, False, True, False, True]),
@@ -462,11 +464,12 @@ class GuardTest(unittest.TestCase):
         ):
             degraded.touch()
             rc = guard.recover('warp', self.config, self.state, dual_stack=True)
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 0)
         set_.assert_not_called()
 
-        # when marker is absent, search runs and touches degraded marker on failure while v6 was alive
+        # when marker is absent, search runs; live IPv6 stays green without retry_marker or reregister
         degraded.unlink()
+        guard.write_fail_count(counter, 5)
         with (
             patch.object(guard, 'ensure_ipv6_routing'),
             patch.object(guard, 'healthy', return_value=False),
@@ -474,10 +477,38 @@ class GuardTest(unittest.TestCase):
             patch.object(guard, 'peer_state', return_value=('peer', OLD)),
             patch.object(guard, 'candidates', return_value=[NEW]),
             patch.object(guard, 'set_endpoint') as set_,
+            patch.object(guard, 'reregister_account') as rereg,
+        ):
+            rc = guard.recover('warp', self.config, self.state, dual_stack=True, allow_reregister=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(degraded.exists())
+        self.assertFalse(retry.exists())
+        self.assertFalse(counter.exists())
+        rereg.assert_not_called()
+        self.assertEqual(set_.call_args_list, [call('warp', 'peer', NEW), call('warp', 'peer', OLD)])
+
+    def test_dual_stack_ipv6_failure_bypasses_degraded_delay_and_fails(self):
+        self.config.write_text(
+            '[Interface]\nPostUp = ip -6 rule add pref 31778 oif %i lookup 62118\n'
+            f'[Peer]\nEndpoint = {OLD}\n'
+        )
+        degraded = self.state / 'warp.last-degraded-search'
+        retry = self.state / 'warp.last-failed-search'
+        counter = self.state / 'warp.failed-searches'
+        degraded.touch()
+        with (
+            patch.object(guard, 'ensure_ipv6_routing'),
+            patch.object(guard, 'healthy', return_value=False),
+            # degraded check (v6=False), direct check (True), v6_was_alive (False)
+            patch.object(guard, 'traffic_works', side_effect=[False, True, False]),
+            patch.object(guard, 'peer_state', return_value=('peer', OLD)),
+            patch.object(guard, 'candidates', return_value=[NEW]),
+            patch.object(guard, 'set_endpoint') as set_,
         ):
             rc = guard.recover('warp', self.config, self.state, dual_stack=True)
         self.assertEqual(rc, 1)
-        self.assertTrue(degraded.exists())
+        self.assertTrue(retry.exists())
+        self.assertEqual(guard.read_fail_count(counter), 1)
         self.assertEqual(set_.call_args_list, [call('warp', 'peer', NEW), call('warp', 'peer', OLD)])
 
     def test_rotate_backups_and_per_interface_account_path(self):

@@ -462,9 +462,6 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
             degraded_marker.unlink(missing_ok=True)
             fail_counter.unlink(missing_ok=True)
             return 0
-    if retry_marker.exists() and time.time() - retry_marker.stat().st_mtime < RETRY_DELAY:
-        print('Verified endpoint search will retry after the cooldown', file=sys.stderr)
-        return 1
     if (
         dual_stack
         and degraded_marker.exists()
@@ -472,6 +469,9 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
         and traffic_works(interface, 6)
     ):
         print('IPv6 tunnel is alive; deferring degraded IPv4 endpoint search', file=sys.stderr)
+        return 0
+    if retry_marker.exists() and time.time() - retry_marker.stat().st_mtime < RETRY_DELAY:
+        print('Verified endpoint search will retry after the cooldown', file=sys.stderr)
         return 1
     if not traffic_works():
         print('Direct probes also failed; WARP endpoint left alone', file=sys.stderr)
@@ -512,6 +512,12 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
         if selected is None:
             set_endpoint(interface, peer, original)
 
+    if dual_stack and v6_was_alive and traffic_works(interface, 6):
+        fail_counter.unlink(missing_ok=True)
+        degraded_marker.touch()
+        print(f'WARP IPv4 degraded; IPv6 healthy on {original}, deferring next IPv4 search', file=sys.stderr)
+        return 0
+
     fails = read_fail_count(fail_counter) + 1
     write_fail_count(fail_counter, fails)
     if (
@@ -526,8 +532,6 @@ def recover(interface, config, state_dir, family=4, regions=(), *, dual_stack=Fa
             fail_counter.unlink(missing_ok=True)
             return 0
     retry_marker.touch()
-    if dual_stack and v6_was_alive:
-        degraded_marker.touch()
     print(f'No verified WARP endpoint found; restored {original} (failed searches: {fails})', file=sys.stderr)
     return 1
 
